@@ -102,6 +102,8 @@ RINGTONES_ENDPOINT = "/ringtones"
 SIREN_ENDPOINT = DOORBELLS_ENDPOINT + "/siren_{1}"
 SNAPSHOT_ENDPOINT = "/clients_api/snapshots/image/{0}"
 SNAPSHOT_TIMESTAMP_ENDPOINT = "/clients_api/snapshots/timestamps"
+# Image attached to a push notification; Ring expires it within minutes
+SNAPSHOT_UUID_ENDPOINT = "/clients_api/snapshots/uuid"
 TAKE_SNAPSHOT_ENDPOINT = "/snapshots/next/{0}"
 TESTSOUND_CHIME_ENDPOINT = CHIMES_ENDPOINT + "/play_sound"
 URL_DOORBELL_HISTORY = DOORBELLS_ENDPOINT + "/history"

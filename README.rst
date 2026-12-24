@@ -263,6 +263,63 @@ These fields come from received push notifications; the library does not fetch
 historical AI descriptions. ``async_history(detection_type=...)`` filters history
 by any detection in a ding.
 
+Camera images
++++++++++++++
+
+``RingSnapshotTracker`` keeps the newest image of each camera in memory, without
+waking battery cameras to get it.
+
+.. code-block:: python
+
+    from ring_doorbell import RingSnapshotTracker
+
+    def on_image(device_api_id):
+        image = tracker.latest_image(device_api_id)
+        if image:
+            print(image.source, image.taken_at, image.content_type)
+
+    tracker = RingSnapshotTracker(ring)
+    remove_callback = tracker.add_callback(on_image)
+    await tracker.start()  # or start(devices=[camera, ...])
+    ...
+    await tracker.stop()
+
+It collects images from three places:
+
+* Snapshot Capture. Snapshot times are polled once a minute, and each new
+  snapshot is downloaded. A battery camera, solar included, is asked only once
+  its next snapshot is due, because asking makes Ring take a new one. A battery
+  camera with no snapshot yet, or an overdue one, is asked every minute. A camera
+  with Snapshot Capture off is never asked.
+* Notifications. The image attached to a motion or ding notification is
+  downloaded as it arrives. This needs a running event listener.
+* Recordings. The middle frame of the newest ready recording is taken with ffmpeg.
+  This needs a subscription. Ring lists a few recordings as ready that have no
+  video; those are skipped once they are five minutes old, and
+  ``has_no_video(device_api_id, recording_id)`` returns ``True`` for them. They
+  are found while taking frames, so not without ffmpeg.
+
+The tracker does not update devices or history itself. Keep calling
+``ring.async_update_devices()``, which tells it each camera's power mode and
+Snapshot Capture settings, and ``async_history()`` on each camera, where it finds
+new recordings.
+
+ffmpeg is used for recordings and for notification images that Ring sends as a
+raw H.264 frame. ``RingSnapshotTracker(ring, ffmpeg_binary=None)`` does without
+it: no frames are taken from recordings, and a raw frame is kept as it is, with
+the content type ``video/h264``.
+
+``latest_image(device_api_id)`` returns the newest ``RingImage`` of the camera,
+or ``None``. Reading it makes no requests. ``add_callback(callback)`` calls
+``callback(device_api_id)`` when a camera has a newer image or Snapshot Capture
+time, or a recording turns out to have no video, and returns a function that
+removes the callback. ``stop`` keeps the
+images already held.
+
+On a doorbell or camera, ``async_get_latest_snapshot()`` returns the image and
+its time from the running tracker, and only reads it. ``async_take_snapshot()``
+is different: it asks Ring for a fresh image, which wakes a battery camera.
+
 Listing devices linked to your account
 ++++++++++++++++++++++++++++++++++++++
 .. code-block:: python

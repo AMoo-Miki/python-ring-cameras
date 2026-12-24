@@ -31,7 +31,8 @@ class RingEvent:
     # ``riid``, ``is_update`` True) typically only delivers a better
     # ``description``.
     riid: str | None = None
-    # Image Ring attached to the notification. Ring expires it within minutes.
+    # Image Ring attached to the notification: fetch it with
+    # RingDoorBell.async_get_event_image() soon, Ring expires it within minutes.
     image_uuid: str | None = None
     # When the image was taken, in epoch seconds.
     image_taken_at: float | None = None
