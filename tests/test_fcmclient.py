@@ -118,6 +118,13 @@ def _client(
         # A header without the parameter is passed through.
         ("p256ecdsa=CCCC", "dh", "p256ecdsa=CCCC"),
         ("", "dh", ""),
+        # Parameters can also be separated by commas.
+        ("keyid=p256dh, dh=AAAA", "dh", "dh=AAAA"),
+        ("dh=AAAA,p256ecdsa=CCCC", "dh", "dh=AAAA"),
+        # A quoted value.
+        ('salt="BB"', "salt", "salt=BB=="),
+        # Parameter names are not case sensitive.
+        ("DH=AAAA; p256ecdsa=CCCC", "dh", "dh=AAAA"),
     ],
 )
 def test_normalize_webpush_header(header: str, name: str, expected: str) -> None:

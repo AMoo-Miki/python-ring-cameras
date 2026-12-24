@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from async_timeout import timeout as asyncio_timeout
+from aiohttp import ClientError
 from firebase_messaging import FcmPushClientRunState, FcmRegisterConfig
 
 from ring_doorbell.const import (
@@ -30,7 +31,7 @@ from ring_doorbell.const import (
     SUBSCRIPTION_ENDPOINT,
 )
 from ring_doorbell.event import RingEvent, RingEventKey
-from ring_doorbell.exceptions import RingError
+from ring_doorbell.exceptions import AuthenticationError, RingError
 from ring_doorbell.util import parse_datetime
 
 from .fcmclient import RingFcmPushClient
@@ -43,18 +44,68 @@ _logger = logging.getLogger(__name__)
 
 OnNotificationCallable = Callable[[RingEvent], None]
 CredentialsUpdatedCallable = Callable[[dict[str, Any]], None]
+ConnectionCallable = Callable[[bool], None]
 
 
-class _RegistrationError(RuntimeError):
-    """FCM could not register the push receiver."""
+@dataclass
+class _Schedule:
+    """Backoff and timing state of the listener's supervisor."""
+
+    connect_delay: float
+    refresh_delay: float
+    next_refresh: float
+    next_connect: float = 0.0
+    down_since: float | None = None
+    dead_since: float | None = None
 
 
 class RingEventListener:
     """Class to connect to firebase cloud messaging."""
 
-    RECEIVER_CHECK_INTERVAL = 60
-    SESSION_REFRESH_RETRY_INTERVAL = 300
+    # Ring appears to drop session info after ~24 hours, which silently stops
+    # push notifications (ring-client-api refreshes every 12 hours for the same
+    # reason), so the session and subscription are refreshed for as long as the
+    # listener runs.
     SESSION_REFRESH_INTERVAL = 60 * 60 * 12
+    # Backoff between failed attempts.
+    RETRY_MIN_DELAY = 30
+    RETRY_MAX_DELAY = 60 * 30
+    # How often a healthy push connection is checked.
+    WATCHDOG_INTERVAL = 60
+    # How often it is checked while not connected, so a new connection is
+    # reported promptly.
+    CONNECTING_POLL_INTERVAL = 1
+    # firebase-messaging retries a dropped connection itself (5 attempts with
+    # growing sleeps; longer if connects time out) and then gives up for good.
+    # While it is still retrying it gets this long before the listener takes
+    # over.
+    RECEIVER_DOWN_GRACE = 60 * 5
+    # A connection that lasted this long was a working one. A server that accepts
+    # the login and hangs up would otherwise be retried without any backoff.
+    CONNECTION_STABLE_AFTER = 60
+    # Once a push client is dead it is replaced at once if it had been working,
+    # otherwise after a delay that doubles with each takeover that never
+    # connects, so a long outage neither spins nor delays recovery much.
+    RECONNECT_MIN_DELAY = 30
+    RECONNECT_MAX_DELAY = 60 * 5
+    # With the configured 60 second server heartbeat, a connection that has
+    # received nothing for this long is dead even if it still reports STARTED.
+    RECEIVER_STALE_AFTER = 60 * 5
+    # On this many takeovers in a row without a connection, check in with FCM
+    # and re-subscribe once, in case the registration itself is the problem.
+    FULL_RECONNECT_AFTER = 3
+    # A drop is reported only once it has lasted this long. Most last seconds and
+    # lose next to nothing, but reporting them makes everything that depends on
+    # the connection flicker to unavailable.
+    CONNECTION_LOST_AFTER = 60
+
+    _EXPECTED_ERRORS = (
+        RingError,
+        ClientError,
+        TimeoutError,
+        OSError,
+        RuntimeError,
+    )
 
     def __init__(
         self,
@@ -71,42 +122,129 @@ class RingEventListener:
         self._ring = ring
 
         self._callbacks: dict[int, OnNotificationCallable] = {}
+        self._connection_callbacks: dict[int, ConnectionCallable] = {}
+        self._connection_callback_counter = 0
         self.subscribed = False
+        self.started = False
         self._device_model = self._ring.auth.get_device_model()
 
         self._credentials = credentials
         self._credentials_updated_callback = credentials_updated_callback
 
         self._receiver: RingFcmPushClient | None = None
-        self._receiver_start_called = False
-        self._lifecycle_lock = asyncio.Lock()
-        self._default_callback_id: int | None = None
         self._config: RingEventListenerConfig = (
             config or RingEventListenerConfig.default_config()
         )
 
+        self._default_callback_id: int | None = None
         self._subscription_counter = 1
         self._intercom_unlock_counter: dict[int, int] = {}
 
-        self.session_refresh_task: asyncio.Task | None = None
+        # asyncio primitives are created lazily inside the running loop
+        self._lifecycle_lock: asyncio.Lock | None = None
+        self._first_attempt_done: asyncio.Event | None = None
+        self._wake_supervisor: asyncio.Event | None = None
+        self._supervisor_task: asyncio.Task | None = None
+        self._connect_ok = False
+        self._was_working = False
+        self._connected_since = 0.0
+        self._subscription_refused = False
+        self._stuck_count = 0
+        self._last_connected = False
+        self._reported_connected = False
+        self._drop_report: asyncio.TimerHandle | None = None
+        self._unexpected_logged: set[type[BaseException]] = set()
         self.fcm_token: str | None = None
 
         self._seen_events: set[RingEventKey] = set()
 
     @property
-    def started(self) -> bool:
-        """Return whether the listener is running, including during reconnection."""
-        return self.session_refresh_task is not None
+    def connected(self) -> bool:
+        """Return True when the push connection is up and subscribed with ring.
+
+        ``started`` only means the listener is running; it may still be
+        registering or recovering from a dropped connection. A connection that
+        dropped less than ``CONNECTION_LOST_AFTER`` seconds ago still counts as
+        connected. Always False when the listener is not started.
+        """
+        return self.started and (self._reported_connected or self._up)
 
     @property
-    def connected(self) -> bool:
-        """Return whether the current push receiver is logged in."""
-        return bool(self._receiver and self._receiver.is_started())
+    def _up(self) -> bool:
+        """Return True when the connection is up at this moment."""
+        return bool(
+            self.started
+            and self.subscribed
+            and self._receiver
+            and self._receiver.is_started()
+        )
+
+    def add_connection_callback(
+        self, callback: ConnectionCallable
+    ) -> Callable[[], None]:
+        """Call ``callback(connected)`` whenever ``connected`` changes.
+
+        Returns a function that removes the callback. Unlike notification
+        callbacks these are kept across stop() and start().
+        """
+        self._connection_callback_counter += 1
+        key = self._connection_callback_counter
+        self._connection_callbacks[key] = callback
+
+        def _remove() -> None:
+            self._connection_callbacks.pop(key, None)
+
+        return _remove
+
+    def _update_connected(self) -> None:
+        """Note a change of the connection, and report it when it is due."""
+        up = self._up
+        if up == self._last_connected:
+            return
+        self._last_connected = up
+        _logger.debug("Push connection %s", "up" if up else "down")
+        if up:
+            self._connected_since = time.monotonic()
+            self._cancel_drop_report()
+            self._report_connected(connected=True)
+        elif self._reported_connected:
+            self._drop_report = asyncio.get_running_loop().call_later(
+                self.CONNECTION_LOST_AFTER, self._report_drop
+            )
+
+    def _report_drop(self) -> None:
+        """Report a drop that has lasted."""
+        self._drop_report = None
+        if self._up:
+            # Back without anything having said so; record it, or the next drop
+            # would go unnoticed
+            self._update_connected()
+        else:
+            self._report_connected(connected=False)
+
+    def _cancel_drop_report(self) -> None:
+        if self._drop_report:
+            self._drop_report.cancel()
+            self._drop_report = None
+
+    def _report_connected(self, *, connected: bool) -> None:
+        """Tell the connection callbacks, unless they were last told the same."""
+        if connected == self._reported_connected:
+            return
+        self._reported_connected = connected
+        for callback in list(self._connection_callbacks.values()):
+            try:
+                callback(connected)
+            except Exception:
+                _logger.exception("Error in ring connection callback")
 
     def _credentials_updated_cb(self, creds: dict[str, Any]) -> None:
         self._credentials = creds
         if self._credentials_updated_callback:
-            self._credentials_updated_callback(creds)
+            try:
+                self._credentials_updated_callback(creds)
+            except Exception:
+                _logger.exception("Error in ring credentials callback")
 
     async def add_subscription_to_ring(self, token: str) -> None:
         """Add subscription to ring."""
@@ -133,8 +271,7 @@ class RingEventListener:
         )
         if resp.status_code != 204:
             _logger.error(
-                "Unable to checkin to listen service, "
-                "response was %s %s, event listener not started",
+                "Unable to subscribe to ring push notifications, response was %s %s",
                 resp.status_code,
                 resp.text,
             )
@@ -170,69 +307,85 @@ class RingEventListener:
 
         del self._callbacks[subscription_id]
 
+    def _lock(self) -> asyncio.Lock:
+        if self._lifecycle_lock is None:
+            self._lifecycle_lock = asyncio.Lock()
+        return self._lifecycle_lock
+
     async def stop(self) -> None:
-        """Stop the listener."""
-        async with self._lifecycle_lock:
-            if task := self.session_refresh_task:
-                self.session_refresh_task = None
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-            await self._stop_locked(clear_callbacks=True)
+        """Stop the listener and clear the notification callbacks.
 
-    async def _stop_locked(self, *, clear_callbacks: bool) -> None:
-        """Stop the listener while holding the lifecycle lock."""
-        receiver = self._receiver
-        self._receiver = None
+        Safe to call at any time, including while start() is still connecting.
+        start() and stop() are serialised, so a start() issued during a stop()
+        runs after it completes.
+        """
+        async with self._lock():
+            self.started = False
+            self._connect_ok = False
+            # A stop is not a drop that might mend, so report it without delay
+            self._cancel_drop_report()
+            self._report_connected(connected=False)
 
-        try:
-            if receiver and self._receiver_start_called:
-                await receiver.stop()
-        finally:
-            self._receiver_start_called = False
-
-            if self._default_callback_id is not None:
-                self._callbacks.pop(self._default_callback_id, None)
-                self._default_callback_id = None
-            if clear_callbacks:
+            task = self._supervisor_task
+            self._supervisor_task = None
+            try:
+                if task and not task.done():
+                    task.cancel()
+                    if task is not asyncio.current_task():
+                        # Unlike awaiting the task, this does not swallow a
+                        # cancellation of stop() itself
+                        await asyncio.wait({task})
+            finally:
+                # Also when stop() is cancelled, or the push client would go on
+                # running in a listener that says it is stopped
+                await self._stop_receiver()
                 self._callbacks = {}
-
-            self.subscribed = False
-            self.fcm_token = None
+                self._default_callback_id = None
+                self.subscribed = False
+                self.fcm_token = None
+                self._update_connected()
 
     async def start(
         self,
         *,
         timeout: int = 10,
     ) -> bool:
-        """Start the listener."""
-        async with self._lifecycle_lock:
-            if self.started:
-                return True
-            delay = self.RECEIVER_CHECK_INTERVAL
-            try:
-                if not await self._start_locked(timeout):
-                    return False
-            except _RegistrationError:
-                delay = self.SESSION_REFRESH_RETRY_INTERVAL
-                _logger.warning(
-                    "FCM registration failed; retrying in %s seconds", delay
-                )
+        """Start the listener.
 
-            self.session_refresh_task = asyncio.create_task(
-                self._periodic_session_refresh(timeout, delay)
+        Registering, subscribing, refreshing the session and recovering a dead
+        push connection happen in a background supervisor task that retries
+        until stop() is called. This waits up to ``timeout`` seconds for the
+        first attempt and returns whether it registered, subscribed and launched
+        the push client; on False the listener keeps trying in the background.
+        Use ``connected`` or add_connection_callback() to follow the connection.
+        """
+        async with self._lock():
+            if not self.started:
+                self._launch()
+            task = self._supervisor_task
+            first_attempt = self._first_attempt_done
+        if TYPE_CHECKING:
+            assert task
+            assert first_attempt
+
+        # Not under the lock, so that stop() can run meanwhile
+        waiter = asyncio.ensure_future(first_attempt.wait())
+        try:
+            await asyncio.wait(
+                {waiter, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
             )
-            return True
+        finally:
+            waiter.cancel()
+        return self._supervisor_task is task and self._connect_ok
 
-    async def _start_locked(self, timeout: int) -> bool:
-        """Start the listener while holding the lifecycle lock."""
+    def _launch(self) -> None:
+        """Register the ring callback and start the supervisor task."""
         _logger.debug("Starting event listener")
-        if self._receiver:
-            await self._stop_locked(clear_callbacks=False)
-
-        receiver = self._create_receiver()
-        if not await self._checkin_and_subscribe(receiver):
-            return False
+        self.started = True
+        self._connect_ok = False
+        self._was_working = False
+        self._stuck_count = 0
+        self._first_attempt_done = asyncio.Event()
 
         # Consumers may read active_alerts() inside their callback.
         self._default_callback_id = self._subscription_counter
@@ -241,97 +394,261 @@ class RingEventListener:
             self._default_callback_id: self._ring._add_event_to_dings_data,  # noqa: SLF001
             **self._callbacks,
         }
-        try:
-            async with asyncio_timeout(timeout):
-                self._receiver_start_called = True
-                await receiver.start()
-                while not receiver.is_started():  # noqa: ASYNC110
-                    await asyncio.sleep(0.05)
-        except TimeoutError:
-            await self._stop_locked(clear_callbacks=False)
-            _logger.warning("Push login timed out; the listener will retry")
-        except BaseException:
-            await self._stop_locked(clear_callbacks=False)
-            raise
+        self._supervisor_task = asyncio.create_task(self._supervise())
 
-        return True
+    async def _supervise(self) -> None:
+        """Keep the push subscription alive until the listener is stopped.
 
-    def _create_receiver(self) -> RingFcmPushClient:
-        """Create the FCM receiver for this listener."""
-        fcm_config = FcmRegisterConfig(
-            FCM_PROJECT_ID, FCM_APP_ID, FCM_API_KEY, FCM_RING_SENDER_ID
+        Connecting and refreshing each keep their own schedule and backoff, so
+        a failure in one never stops the connection from being watched.
+        """
+        sched = _Schedule(
+            connect_delay=self.RETRY_MIN_DELAY,
+            refresh_delay=self.RETRY_MIN_DELAY,
+            next_refresh=time.monotonic() + self.SESSION_REFRESH_INTERVAL,
         )
-        self._receiver = RingFcmPushClient(
+        while self.started:
+            problem = self._receiver_problem()
+            if problem is None:
+                await self._when_healthy(sched)
+            else:
+                await self._when_unhealthy(sched, problem)
+            self._update_connected()
+            if self._first_attempt_done:
+                self._first_attempt_done.set()
+            # Not ``connected``: a drop not yet reported needs watching too
+            if self._up:
+                wait = min(
+                    self.WATCHDOG_INTERVAL,
+                    max(0, sched.next_refresh - time.monotonic()),
+                )
+            else:
+                wait = self.CONNECTING_POLL_INTERVAL
+            await self._sleep(wait)
+
+    async def _sleep(self, wait: float) -> None:
+        """Sleep until the next check, or until the push client dies."""
+        if self._wake_supervisor is None:
+            self._wake_supervisor = asyncio.Event()
+        self._wake_supervisor.clear()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake_supervisor.wait(), wait)
+
+    def _on_receiver_terminated(self) -> None:
+        """Have the supervisor replace a push client that shut itself down."""
+        if self._wake_supervisor:
+            self._wake_supervisor.set()
+
+    async def _when_healthy(self, sched: _Schedule) -> None:
+        sched.down_since = sched.dead_since = None
+        if time.monotonic() - self._connected_since >= self.CONNECTION_STABLE_AFTER:
+            self._was_working = True
+            self._stuck_count = 0
+        if time.monotonic() < sched.next_refresh:
+            return
+        try:
+            await self._refresh_session()
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:  # noqa: BLE001
+            wait = self._error_wait(ex, sched.refresh_delay)
+            self._log_error(ex, wait)
+            sched.next_refresh = time.monotonic() + wait
+            sched.refresh_delay = min(sched.refresh_delay * 2, self.RETRY_MAX_DELAY)
+        else:
+            sched.refresh_delay = self.RETRY_MIN_DELAY
+            sched.next_refresh = time.monotonic() + self.SESSION_REFRESH_INTERVAL
+
+    async def _when_unhealthy(self, sched: _Schedule, problem: str) -> None:
+        now = time.monotonic()
+        if self._receiver is None:
+            due = 0.0
+        elif problem == "dead":
+            sched.dead_since = sched.dead_since or now
+            due = sched.dead_since + self._reconnect_delay()
+        else:
+            # firebase-messaging is still retrying; give it time first
+            sched.down_since = sched.down_since or now
+            due = sched.down_since + self.RECEIVER_DOWN_GRACE
+        if now < max(due, sched.next_connect):
+            return
+        try:
+            if self._receiver is None:
+                await self._full_connect()
+                # From the age of the session, which may be an older one
+                sched.next_refresh = (
+                    self._ring.session_refresh_time or time.monotonic()
+                ) + self.SESSION_REFRESH_INTERVAL
+            else:
+                _logger.warning(
+                    "Push connection %s, reconnecting",
+                    "lost" if problem == "dead" else "stuck",
+                )
+                if not self._was_working:
+                    self._stuck_count += 1
+                await self._reconnect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:  # noqa: BLE001
+            wait = self._error_wait(ex, sched.connect_delay)
+            self._log_error(ex, wait)
+            sched.next_connect = time.monotonic() + wait
+            sched.connect_delay = min(sched.connect_delay * 2, self.RETRY_MAX_DELAY)
+        else:
+            sched.connect_delay = self.RETRY_MIN_DELAY
+            sched.down_since = sched.dead_since = None
+
+    def _reconnect_delay(self) -> float:
+        """Return how long to wait before replacing a dead push client.
+
+        Immediately after a working connection drops; otherwise backing off, as
+        each takeover that never connects means the network is still down.
+        """
+        if self._was_working:
+            return 0
+        return min(
+            self.RECONNECT_MIN_DELAY * 2**self._stuck_count, self.RECONNECT_MAX_DELAY
+        )
+
+    def _error_wait(self, ex: Exception, delay: float) -> float:
+        # A revoked login does not fix itself quickly; do not hammer the API
+        return self.RETRY_MAX_DELAY if isinstance(ex, AuthenticationError) else delay
+
+    def _log_error(self, ex: Exception, wait: float) -> None:
+        if isinstance(ex, self._EXPECTED_ERRORS):
+            _logger.warning(
+                "Ring push listener error, retrying in %s seconds: %s", wait, ex
+            )
+        elif type(ex) not in self._unexpected_logged:
+            # Full traceback once per error type, then a plain line
+            self._unexpected_logged.add(type(ex))
+            _logger.exception(
+                "Unexpected ring push listener error, retrying in %s seconds", wait
+            )
+        else:
+            _logger.warning(
+                "Unexpected ring push listener error, retrying in %s seconds: %r",
+                wait,
+                ex,
+            )
+
+    def _receiver_problem(self) -> str | None:
+        """Return "dead", "down" or None for a healthy push client.
+
+        firebase-messaging leaves the client STOPPING after it gives up
+        reconnecting, returns from its listen task without stopping when the
+        first connection fails, and stops heartbeating for good if its monitor
+        task errors, so its run state alone cannot be trusted.
+        """
+        receiver = self._receiver
+        if receiver is None or receiver.run_state in (
+            FcmPushClientRunState.STOPPING,
+            FcmPushClientRunState.STOPPED,
+        ):
+            return "dead"
+        if any(task.done() for task in receiver.tasks):
+            return "dead"
+        if not receiver.is_started():
+            return "down"
+        last = receiver.last_message_time
+        if last is not None and time.time() - last > self.RECEIVER_STALE_AFTER:
+            return "dead"
+        return None
+
+    def _new_receiver(self) -> RingFcmPushClient:
+        return RingFcmPushClient(
             self._on_notification,
-            fcm_config,
+            FcmRegisterConfig(
+                FCM_PROJECT_ID, FCM_APP_ID, FCM_API_KEY, FCM_RING_SENDER_ID
+            ),
             self._credentials,
             self._credentials_updated_cb,
             config=self._config,
             http_client_session=self._ring.auth.session,
+            on_terminate=self._on_receiver_terminated,
+            on_state_change=self._update_connected,
         )
-        return self._receiver
 
-    async def _checkin_and_subscribe(self, receiver: RingFcmPushClient) -> bool:
-        """Register the FCM client and subscribe its token with Ring."""
-        try:
-            self.fcm_token = await receiver.checkin_or_register()
-        except RuntimeError as err:
-            # firebase-messaging reports registration failures as RuntimeError.
-            await self._stop_locked(clear_callbacks=False)
-            raise _RegistrationError from err
-        except BaseException:
-            await self._stop_locked(clear_callbacks=False)
-            raise
-        if not self.fcm_token:
-            _logger.error(
-                "Ring listener unable to check in to fcm, event listener not started"
-            )
-            await self._stop_locked(clear_callbacks=False)
-            return False
-
-        try:
-            if not self.subscribed:
-                await self.add_subscription_to_ring(self.fcm_token)
-        except BaseException:
-            await self._stop_locked(clear_callbacks=False)
-            raise
-        if not self.subscribed:
-            await self._stop_locked(clear_callbacks=False)
-            return False
-        return True
-
-    async def _periodic_session_refresh(self, timeout: int, delay: int) -> None:
-        while True:
-            await asyncio.sleep(delay)
+    async def _stop_receiver(self) -> None:
+        receiver = self._receiver
+        self._receiver = None
+        # FcmPushClient.stop() fails if start() was never called on it
+        if receiver and receiver.run_state != FcmPushClientRunState.CREATED:
             try:
-                async with self._lifecycle_lock:
-                    await self._maintain_receiver(timeout)
-            except Exception:
-                _logger.exception("Error maintaining Ring push notifications")
-                delay = self.SESSION_REFRESH_RETRY_INTERVAL
-            else:
-                delay = self.RECEIVER_CHECK_INTERVAL
+                await receiver.stop()
+            except Exception:  # noqa: BLE001
+                _logger.debug("Error stopping push client", exc_info=True)
 
-    async def _maintain_receiver(self, timeout: int) -> None:
-        # FCM handles transient reconnects itself. Restart after it gives up.
-        if self._receiver is None or self._receiver.run_state in (
-            FcmPushClientRunState.STOPPING,
-            FcmPushClientRunState.STOPPED,
-        ):
-            await self._start_locked(timeout)
-            return
+    async def _full_connect(self) -> None:
+        """Check in to FCM, subscribe the token with ring and start the client."""
+        self._connect_ok = False
+        self._was_working = False
+        await self._stop_receiver()
+        receiver = self._new_receiver()
+        try:
+            token = await receiver.checkin_or_register()
+        except (KeyError, TypeError, ValueError) as ex:
+            if not self._credentials:
+                raise
+            # Corrupt stored credentials never recover; register afresh now
+            _logger.warning(
+                "Stored push credentials are unusable (%r), registering afresh", ex
+            )
+            self._credentials = None
+            receiver = self._new_receiver()
+            token = await receiver.checkin_or_register()
+        if not token:
+            msg = "Ring listener unable to check in to fcm"
+            raise RingError(msg)
+        self.fcm_token = token
+
+        # Check-in may have registered a new token, so always re-subscribe; only
+        # replace the session when it is old enough to have been dropped, or when
+        # ring refused the last subscription, which may be why.
         refreshed = self._ring.session_refresh_time
         if (
             refreshed is None
-            or time.monotonic() - refreshed >= self.SESSION_REFRESH_INTERVAL
+            or time.monotonic() - refreshed > self.SESSION_REFRESH_INTERVAL
+            or self._subscription_refused
         ):
             await self._ring.async_create_session()
-            self.subscribed = False
-        if not self.subscribed and self.fcm_token:
-            await self.add_subscription_to_ring(self.fcm_token)
-            if not self.subscribed:
-                msg = "Ring refused the push notification subscription"
-                raise RingError(msg)
+        await self.add_subscription_to_ring(token)
+        self._subscription_refused = not self.subscribed
+        if not self.subscribed:
+            msg = "Unable to subscribe to ring push notifications"
+            raise RingError(msg)
+
+        self._receiver = receiver
+        await receiver.start()
+        self._connect_ok = True
+
+    async def _reconnect(self) -> None:
+        """Replace a dead push client, reusing the registered credentials."""
+        self._was_working = False
+        if (
+            not self._credentials
+            or not self.subscribed
+            or self._stuck_count == self.FULL_RECONNECT_AFTER
+        ):
+            await self._full_connect()
+            return
+        await self._stop_receiver()
+        receiver = self._new_receiver()
+        self._receiver = receiver
+        await receiver.start()
+
+    async def _refresh_session(self) -> None:
+        if TYPE_CHECKING:
+            assert self.fcm_token
+        _logger.debug("Refreshing ring session")
+        await self._ring.async_create_session()
+        was_subscribed = self.subscribed
+        await self.add_subscription_to_ring(self.fcm_token)
+        if not self.subscribed:
+            # The existing subscription most likely still works
+            self.subscribed = was_subscribed
+            msg = "Unable to re-subscribe to ring push notifications"
+            raise RingError(msg)
 
     def _get_ding_event(self, gcm_data: dict[str, Any]) -> RingEvent:
         ding = gcm_data["ding"]

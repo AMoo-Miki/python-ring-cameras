@@ -187,10 +187,22 @@ Event Listener
     event_listener.add_notification_callback(_event_handler(ring).on_event)
     await event_listener.start()
 
-The listener retries failed FCM registration in the background every five minutes.
-Its ``started`` property stays true during registration retries and reconnection.
-Use ``connected`` to check whether the receiver is logged in. Call
-``await event_listener.stop()`` at shutdown.
+``start`` waits up to ``timeout`` seconds (10 by default) for the first attempt
+to connect. It returns true once the listener has registered, subscribed and
+launched the push client, and false if the attempt failed or is still running.
+It does not raise when connecting fails: the listener retries in the background,
+from 30 seconds up to 30 minutes apart, and replaces a push connection that dies.
+
+The ``started`` property means the listener is running. ``connected`` means it is
+also logged in and subscribed, which can be a moment after ``start`` returns.
+A connection that drops and returns within a minute counts as connected
+throughout; recovery starts at once all the same.
+``add_connection_callback(callback)`` calls ``callback(connected)`` on every
+change of ``connected``. It returns a function that removes the callback, and the
+callback stays registered across a restart.
+
+Call ``await event_listener.stop()`` at shutdown. This also clears the
+notification callbacks.
 
 Native event metadata
 ~~~~~~~~~~~~~~~~~~~~~
