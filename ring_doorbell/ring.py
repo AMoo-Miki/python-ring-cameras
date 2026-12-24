@@ -18,6 +18,7 @@ from ring_doorbell.generic import RingGeneric
 from ring_doorbell.group import RingLightGroup
 from ring_doorbell.other import RingOther
 from ring_doorbell.stickup_cam import RingStickUpCam
+from ring_doorbell.util import is_ai_description
 
 from .const import (
     API_URI,
@@ -37,6 +38,32 @@ if TYPE_CHECKING:
 _DeviceT = TypeVar("_DeviceT", bound=RingGeneric)
 
 _logger = logging.getLogger(__name__)
+
+
+def _merge_repeat(earlier: RingEvent, later: RingEvent) -> RingEvent:
+    """Return one event for two pushes of the same detection.
+
+    The later push wins, but a repeat can lack what the earlier one had, or
+    bring generic text after the AI description.
+    """
+    detection_type = later.detection_type
+    if detection_type is None:
+        detection_type = earlier.detection_type
+    image = earlier if later.image_uuid is None else later
+    keep_text = not later.description or (
+        bool(earlier.description)
+        and is_ai_description(earlier.description_provider)
+        and not is_ai_description(later.description_provider)
+    )
+    text = earlier if keep_text else later
+    return replace(
+        later,
+        detection_type=detection_type,
+        image_uuid=image.image_uuid,
+        image_taken_at=image.image_taken_at,
+        description=text.description,
+        description_provider=text.description_provider,
+    )
 
 
 class Ring:
@@ -261,30 +288,25 @@ class Ring:
             re for re in self.push_dings_data if now < re.now + re.expires_in
         ]
         # Get unique id dictionary
-        alerts: dict[tuple[int, int, str], RingEvent] = {}
+        alerts: dict[tuple[int, str, str], RingEvent] = {}
         for re in self.push_dings_data:
             key = (re.doorbot_id, re.id, re.kind)
-            previous = alerts.get(key)
-            if previous is None or re.now > previous.now:
+            alert = alerts.get(key)
+            if alert is None:
                 alerts[key] = re
-            elif re.now == previous.now:
-                described = (
-                    previous if previous.description and not re.description else re
-                )
-                alerts[key] = replace(
-                    re,
-                    detection_type=re.detection_type or previous.detection_type,
-                    description=described.description,
-                    description_provider=described.description_provider
-                    or previous.description_provider,
-                )
+            elif (re.riid, re.now) == (alert.riid, alert.now):
+                alerts[key] = _merge_repeat(alert, re)
+            elif re.now > alert.now or (re.now == alert.now and not re.is_update):
+                # A late repeat of an earlier detection must not replace a later
+                # one, also when both happened within the same second
+                alerts[key] = re
 
         for ding_data in self.dings_data:
             expires_at = ding_data.get("now") + ding_data.get("expires_in")
 
             if now < expires_at:
                 re = RingEvent(
-                    id=ding_data["id"],
+                    id=str(ding_data["id"]),
                     doorbot_id=ding_data["doorbot_id"],
                     device_name=ding_data["doorbot_description"],
                     device_kind=ding_data["device_kind"],

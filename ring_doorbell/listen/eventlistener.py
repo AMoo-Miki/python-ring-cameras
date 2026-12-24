@@ -32,7 +32,7 @@ from ring_doorbell.const import (
 )
 from ring_doorbell.event import RingEvent, RingEventKey
 from ring_doorbell.exceptions import AuthenticationError, RingError
-from ring_doorbell.util import parse_datetime
+from ring_doorbell.util import parse_datetime, resolve_motion_subtype
 
 from .fcmclient import RingFcmPushClient
 from .listenerconfig import RingEventListenerConfig
@@ -41,6 +41,9 @@ if TYPE_CHECKING:
     from ring_doorbell.ring import Ring
 
 _logger = logging.getLogger(__name__)
+
+# Beyond any real time (the year 5138), and still safe to divide
+MAX_TIMESTAMP_MS = 1e14
 
 OnNotificationCallable = Callable[[RingEvent], None]
 CredentialsUpdatedCallable = Callable[[dict[str, Any]], None]
@@ -156,7 +159,7 @@ class RingEventListener:
         self._unexpected_logged: set[type[BaseException]] = set()
         self.fcm_token: str | None = None
 
-        self._seen_events: set[RingEventKey] = set()
+        self._seen_events: set[tuple[RingEventKey, str]] = set()
 
     @property
     def connected(self) -> bool:
@@ -653,10 +656,11 @@ class RingEventListener:
     def _get_ding_event(self, gcm_data: dict[str, Any]) -> RingEvent:
         ding = gcm_data["ding"]
         action = gcm_data["action"]
-        subtype = gcm_data["subtype"]
+        subtype = gcm_data.get("subtype")
+        detection_type = ding.get("detection_type")
         if action.lower() == PUSH_ACTION_MOTION.lower():
             kind = KIND_MOTION
-            state = subtype
+            state: str | None = resolve_motion_subtype(subtype, detection_type)
         elif action.lower() == PUSH_ACTION_DING.lower():
             kind = KIND_DING
             state = "ringing"
@@ -666,8 +670,9 @@ class RingEventListener:
 
         created_at = ding["created_at"]
         create_seconds = parse_datetime(created_at).timestamp()
+        image_uuid = ding.get("image_uuid") or None
         return RingEvent(
-            id=ding["id"],
+            id=str(ding["id"]),
             kind=kind,
             doorbot_id=ding["doorbot_id"],
             device_name=ding["device_name"],
@@ -675,6 +680,12 @@ class RingEventListener:
             now=create_seconds,
             expires_in=DEFAULT_LISTEN_EVENT_EXPIRES_IN,
             state=state,
+            detection_type=detection_type,
+            description=(gcm_data.get("aps") or {}).get("alert"),
+            riid=ding.get("riid"),
+            image_uuid=image_uuid,
+            # A legacy push does not say when its image was taken
+            image_taken_at=create_seconds if image_uuid else None,
         )
 
     def _get_intercom_unlock_event(self, gcm_data: dict[str, Any]) -> RingEvent | None:
@@ -687,7 +698,7 @@ class RingEventListener:
             self._intercom_unlock_counter[device_api_id] = 0
         self._intercom_unlock_counter[device_api_id] += 1
         return RingEvent(
-            id=self._intercom_unlock_counter[device_api_id],
+            id=str(self._intercom_unlock_counter[device_api_id]),
             kind=KIND_INTERCOM_UNLOCK,
             doorbot_id=device_api_id,
             device_name=device.name,
@@ -698,18 +709,19 @@ class RingEventListener:
         )
 
     def _check_is_update(self, ring_event: RingEvent) -> None:
-        """Mark repeated event keys as updates, including delayed descriptions."""
+        """Mark repeated detections as updates, including delayed descriptions."""
         now = time.time()
         seen_events = {
-            key
-            for key in self._seen_events
+            (key, riid)
+            for key, riid in self._seen_events
             if (now - key.now) < DEFAULT_LISTEN_EVENT_EXPIRES_IN
         }
-        event_key = ring_event.get_key()
-        if event_key in seen_events:
+        # As text, because an odd riid must not lose the push
+        detection = (ring_event.get_key(), str(ring_event.riid))
+        if detection in seen_events:
             ring_event.is_update = True
         else:
-            seen_events.add(event_key)
+            seen_events.add(detection)
         self._seen_events = seen_events
 
     def _on_notification(
@@ -748,6 +760,7 @@ class RingEventListener:
             return None
 
         android_config = json.loads(android_config_str)
+        _logger.debug("Event data: %s android_config: %s", data_str, android_config_str)
         data = json.loads(data_str)
         event_category = android_config["category"]
         event_kind = PUSH_NOTIFICATION_KINDS.get(event_category, "Unknown")
@@ -756,7 +769,9 @@ class RingEventListener:
         ding = event["ding"]
         event_id = ding.get("id")
         if event_id is None:
-            event_id = event.get("eventito", {}).get("timestamp")
+            event_id = event.get("riid")
+        if event_id is None:
+            event_id = (event.get("eventito") or {}).get("timestamp")
         if event_id is None:
             _logger.debug(
                 "Unexpected Ring event without an id. Full message is:\n%s",
@@ -765,25 +780,41 @@ class RingEventListener:
             return None
         created_at = ding["created_at"]
         create_seconds = parse_datetime(created_at).timestamp()
-        provider = event.get("description_provider")
+        state = ding.get("subtype")
+        detection_type = ding.get("detection_type")
+        if event_kind == KIND_MOTION:
+            state = resolve_motion_subtype(state, detection_type)
         return RingEvent(
-            int(event_id),
+            str(event_id),
             device["id"],
             device_name=device.get("name"),
             device_kind=device.get("kind"),
             kind=event_kind,
             now=create_seconds,
             expires_in=DEFAULT_LISTEN_EVENT_EXPIRES_IN,
-            state=ding["subtype"],
-            detection_type=ding.get("detection_type"),
-            description_provider=provider,
-            description=(
-                android_config.get("body")
-                if isinstance(provider, str)
-                and any(token.strip() == "llm" for token in provider.split(","))
-                else None
-            ),
+            state=state,
+            detection_type=detection_type,
+            description_provider=event.get("description_provider"),
+            description=android_config.get("body"),
+            riid=event.get("riid"),
+            **self._get_image_fields(msg_data),
         )
+
+    @staticmethod
+    def _get_image_fields(msg_data: dict) -> dict[str, Any]:
+        """Return the image_uuid/image_taken_at of a push's ``img`` payload."""
+        try:
+            img = json.loads(msg_data.get("img") or "{}")
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(img, dict) or not (uuid := img.get("snapshot_uuid")):
+            return {}
+        taken_ms: Any = img.get("timestamp")
+        valid = type(taken_ms) in (int, float) and 0 < taken_ms < MAX_TIMESTAMP_MS
+        return {
+            "image_uuid": str(uuid),
+            "image_taken_at": taken_ms / 1000 if valid else None,
+        }
 
     def _get_legacy_ring_event(self, gcm_data: dict) -> RingEvent | None:
         re: RingEvent | None = None

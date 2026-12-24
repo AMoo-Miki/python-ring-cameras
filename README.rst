@@ -207,43 +207,61 @@ notification callbacks.
 Native event metadata
 ~~~~~~~~~~~~~~~~~~~~~
 
-Modern camera push notifications can supply additional fields on ``RingEvent``:
+Push notifications say what Ring detected. Each push is one detection, and these
+``RingEvent`` fields describe it:
 
-* ``detection_type``: Ring's structured detection label, such as ``human`` or
-  ``vehicle``. Labels are passed through unchanged, including future labels.
-  This is separate from the event ``kind`` (for example, ``motion``) and
-  existing ``state`` subtype.
-* ``description_provider``: the provider reported by Ring, or ``None``.
-* ``description``: Ring's native Video Description from the notification body,
-  only when Ring identifies its provider as ``llm``. Generic notification text
-  and bodies from unknown providers are not treated as AI descriptions.
+* ``state``: for motion, ``human``, ``vehicle``, ``package_delivery`` or
+  ``other_motion`` for anything else. The ``KIND_MOTION_*`` constants in
+  ``ring_doorbell.const`` hold these values.
+* ``detection_type``: Ring's own detection label, passed through unchanged,
+  including labels the library does not know.
+* ``id``: the ding, as text.
+* ``riid``: the detection. One ding can hold several, for example a person and
+  then a package, each in its own push with its own ``riid``.
+* ``description``: the notification text, whether it is Ring's generic message
+  or an AI description of the clip.
+* ``description_provider``: the provider reported by Ring, or ``None``. The text
+  is an AI description when one of its comma-separated parts is ``llm``, which
+  ``ring_doorbell.util.is_ai_description()`` checks.
+* ``image_uuid`` and ``image_taken_at``: the image attached to the notification
+  and when it was taken, in epoch seconds. Ring expires the image within
+  minutes.
 
-These fields are optional and default to ``None`` for notifications that do not
-provide them, including legacy notifications. The library does not generate
-descriptions, infer delivery carriers from text, or guarantee a particular set
-of classifications. Availability depends on Ring's device, account settings,
-subscription and notification delivery.
+Any of ``detection_type``, ``riid``, ``description``, ``description_provider``
+and the image fields is ``None`` when Ring does not send it. Older style
+notifications have no provider, and their ``image_taken_at`` is the time of the
+ding. The library does not generate descriptions or infer delivery carriers from
+text. Availability depends on Ring's device, account settings, subscription and
+notification delivery.
 
-Ring may first send a generic notification and later send the native description
-for the same event. Notification callbacks receive the later event with
-``is_update=True`` and the same ``get_key()``. ``ring.active_alerts()`` retains the
-description and detection label when later copies of the same event omit them. Consumers
-should update stored metadata using the event key rather than trigger another
-motion notification. A notification from a different event must not inherit the
-previous event's description.
+Ring may first send a generic notification and later repeat the same detection
+with an AI description. Notification callbacks receive the repeat with
+``is_update=True`` and the same ``get_key()`` and ``riid``. Another detection of
+the same ding has a different ``riid`` and is not an update.
+
+``ring.active_alerts()`` returns one alert per device, ding and kind, holding the
+latest detection. A repeat of that detection keeps the earlier
+``detection_type`` and image if it lacks them, and the earlier description if
+that was an AI description and the repeat is not, or if the repeat has no text.
+Nothing is carried over from one detection to another, and a late repeat of an
+earlier detection does not replace a later one.
 
 .. code-block:: python
 
-    def on_event(event):
-        if event.description is not None:
-            save_native_description(event.get_key(), event.description)
-        if not event.is_update:
-            handle_new_event(event)
+    from ring_doorbell.util import is_ai_description
 
-The metadata is excluded from the event's default representation to avoid
-logging private description text implicitly. Access the fields explicitly.
-This interface describes received push notifications; it does not fetch historical
-AI descriptions or populate null ``cv_properties`` history fields.
+    def on_event(event):
+        if event.description and is_ai_description(event.description_provider):
+            save_ai_description(event.get_key(), event.riid, event.description)
+        if not event.is_update:
+            handle_new_detection(event)
+
+The description, its provider and ``detection_type`` are left out of the event's
+default representation to avoid logging private text implicitly. Access the
+fields explicitly. Debug logging does show the raw push, including its text.
+These fields come from received push notifications; the library does not fetch
+historical AI descriptions. ``async_history(detection_type=...)`` filters history
+by any detection in a ding.
 
 Listing devices linked to your account
 ++++++++++++++++++++++++++++++++++++++

@@ -15,16 +15,24 @@ from tests.conftest import load_alert_v1, load_alert_v2
         ("llm", "A person walks along a path.", "A person walks along a path."),
         ("llm,identity,enriched_name,hero", "A person walks.", "A person walks."),
         ("identity, llm ,hero", "A person walks.", "A person walks."),
-        ("identity,not_llm", "Motion detected", None),
+        ("identity,not_llm", "Motion detected", "Motion detected"),
         ("llm,identity", None, None),
-        ("default", "There is a Person at your Camera", None),
-        (None, "Motion detected", None),
-        ("future_provider", "A person walks along a path.", None),
+        (
+            "default",
+            "There is a Person at your Camera",
+            "There is a Person at your Camera",
+        ),
+        (None, "Motion detected", "Motion detected"),
+        (
+            "future_provider",
+            "A person walks along a path.",
+            "A person walks along a path.",
+        ),
         ("llm", None, None),
     ],
 )
 def test_native_description_source(auth, provider, body, description):
-    """Only Ring's explicitly identified LLM body is a native description."""
+    """The notification body is the description, whoever wrote it."""
     listener = RingEventListener(Ring(auth))
     message = load_alert_v2("camera_motion", 123456782)
     data = json.loads(message["data"]["data"])
@@ -46,7 +54,7 @@ def test_native_description_source(auth, provider, body, description):
     assert event.description_provider == provider
     assert event.detection_type == "human"
     assert event.kind == "motion"
-    assert event.state == "motion"
+    assert event.state == "human"
     if description is not None:
         assert description not in repr(event)
 
@@ -64,7 +72,7 @@ def test_missing_detection_metadata_is_not_inferred(auth):
 
     assert event.detection_type is None
     assert event.description_provider is None
-    assert event.description is None
+    assert event.description == "There is motion at your Garden Floodcam"
     assert event.state == "human"
 
 
@@ -88,7 +96,7 @@ def test_legacy_event_has_no_native_description(auth):
 
     event = listener._get_legacy_ring_event(json.loads(message["data"]["gcmData"]))
 
-    assert event.description is None
+    assert event.description == json.loads(message["data"]["gcmData"])["aps"]["alert"]
     assert event.description_provider is None
     assert event.detection_type is None
 
@@ -140,7 +148,7 @@ async def test_delayed_description_updates_only_its_original_event(auth, mocker)
         assert len(alerts) == 2
         assert alerts[initial.id].description == "A person walks along a path."
         assert alerts[initial.id].is_update is True
-        assert alerts[other.id].description is None
+        assert alerts[other.id].description == "There is motion at your Garden Floodcam"
         assert alerts[other.id].is_update is False
     finally:
         await listener.stop()

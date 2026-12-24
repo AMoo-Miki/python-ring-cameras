@@ -3,16 +3,19 @@
 import asyncio
 import datetime
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import replace
 
 import aiohttp
 import pytest
 from firebase_messaging import FcmPushClientRunState
 from firebase_messaging.proto.mcs_pb2 import DataMessageStanza, LoginResponse
+from freezegun import freeze_time
 from freezegun.api import FrozenDateTimeFactory
-from ring_doorbell import Ring
+from ring_doorbell import Ring, RingEvent
 from ring_doorbell.exceptions import AuthenticationError, RingError
 from ring_doorbell.listen import RingEventListener, RingEventListenerConfig
 from ring_doorbell.listen.eventlistener import _Schedule
@@ -164,13 +167,14 @@ async def test_modern_event_uses_eventito_timestamp_when_ding_id_missing(auth, m
     msg = load_alert_v2("camera_motion", 123456782)
     data = json.loads(msg["data"]["data"])
     data["event"]["ding"].pop("id")
+    data["event"].pop("riid")
     data["event"]["eventito"] = {"timestamp": 1772800029955, "type": "human"}
     msg["data"]["data"] = json.dumps(data)
 
     listener._on_notification(msg, "1234567")
 
     event = callback.call_args.args[0]
-    assert event.id == 1772800029955
+    assert event.id == "1772800029955"
     assert event.doorbot_id == 123456782
     assert event.kind == "motion"
 
@@ -191,6 +195,7 @@ async def test_modern_event_without_identifier_is_ignored(auth, mocker):
     msg = load_alert_v2("camera_motion", 123456782)
     data = json.loads(msg["data"]["data"])
     data["event"]["ding"].pop("id")
+    data["event"].pop("riid")
     data["event"]["eventito"].pop("timestamp")
     msg["data"]["data"] = json.dumps(data)
 
@@ -1719,3 +1724,431 @@ async def test_dead_connection_does_not_block_the_reset(mocker, caplog, fail):
     await asyncio.wait_for(handled.wait(), 2)
     listen_task.cancel()
     assert caplog.text.count("Unexpected exception during read") == 1
+
+
+def _push(device_id: int, push: dict) -> dict:
+    """Build a v2 FCM message from a recorded push."""
+    msg = load_alert_v2("camera_motion", device_id)
+    data = json.loads(msg["data"]["data"])
+    data["event"] = push["event"]
+    msg["data"]["data"] = json.dumps(data)
+    android_config = json.loads(msg["data"]["android_config"])
+    android_config["body"] = push["body"]
+    msg["data"]["android_config"] = json.dumps(android_config)
+    return msg
+
+
+async def test_package_delivery_pushes(auth, freezer: FrozenDateTimeFactory):
+    """Replay a real package delivery: two detections under one ding.
+
+    Ring sends one push per detection (person, then package), each with its own
+    riid, followed by a repeat of each carrying an AI description.
+    """
+    freezer.move_to("2026-10-09T03:15:06Z")
+    pushes = json.loads(load_fixture("listen/package_delivery_pushes.json"))
+    ring = Ring(auth)
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+
+    for i, push in enumerate(pushes):
+        listener._on_notification(_push(123456782, push), str(i))
+
+    assert [e.id for e in events] == ["7694493300000098294"] * 4
+    assert [e.kind for e in events] == ["motion"] * 4
+    assert [e.state for e in events] == [
+        "human",
+        "package_delivery",
+        "human",
+        "package_delivery",
+    ]
+    assert [e.riid[-4:] for e in events] == ["6164", "e063", "6164", "e063"]
+    assert [e.is_update for e in events] == [False, False, True, True]
+    assert [e.description_provider for e in events] == [
+        "default",
+        "default",
+        "llm",
+        "llm",
+    ]
+    assert events[1].description == (
+        "A package has been detected in your Front Door Package Zone"
+    )
+    assert events[2].description == (
+        "An Amazon delivery person is standing next to Amazon boxes."
+    )
+
+
+@pytest.mark.parametrize(
+    ("subtype", "detection_type", "expected"),
+    [
+        ("package_delivery", "package_delivery", "package_delivery"),
+        ("human", "human", "human"),
+        ("vehicle", "vehicle", "vehicle"),
+        ("motion", "motion", "other_motion"),
+        (None, "package_delivery", "package_delivery"),
+        ("loitering", "loitering", "other_motion"),
+    ],
+)
+async def test_motion_state_v2(auth, subtype, detection_type, expected):
+    ring = Ring(auth)
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+
+    msg = load_alert_v2("camera_motion", 123456782)
+    data = json.loads(msg["data"]["data"])
+    data["event"]["ding"]["subtype"] = subtype
+    data["event"]["ding"]["detection_type"] = detection_type
+    msg["data"]["data"] = json.dumps(data)
+    listener._on_notification(msg, "1")
+    assert [e.state for e in events] == [expected]
+    assert events[0].riid == data["event"]["riid"]
+    assert events[0].description == "There is motion at your Garden Floodcam"
+
+
+async def test_motion_state_legacy_package(auth):
+    ring = Ring(auth)
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+
+    msg = load_alert_v1("camera_motion", 123456782)
+    gcm_data = json.loads(msg["data"]["gcmData"])
+    gcm_data["subtype"] = "package_delivery"
+    msg["data"]["gcmData"] = json.dumps(gcm_data)
+    listener._on_notification(msg, "1")
+    assert events[0].state == "package_delivery"
+
+
+_CREATED = "2026-10-09T03:15:00Z"
+
+
+async def _listening(ring: Ring) -> tuple[RingEventListener, list]:
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+    return listener, events
+
+
+def _modern(change: Callable[[dict], object], *, kind: str = "motion") -> dict:
+    """Build a v2 push whose ``data.event`` has been altered by ``change``."""
+    msg = load_alert_v2("camera_motion", 123456782, created_at=_CREATED)
+    data = json.loads(msg["data"]["data"])
+    change(data["event"])
+    msg["data"]["data"] = json.dumps(data)
+    android_config = json.loads(msg["data"]["android_config"])
+    android_config["category"] = f"com.ring.pn.live-event.{kind}"
+    msg["data"]["android_config"] = json.dumps(android_config)
+    return msg
+
+
+async def test_package_stays_the_alert_after_every_later_push(
+    auth, freezer: FrozenDateTimeFactory
+):
+    freezer.move_to("2026-10-09T03:15:06Z")
+    pushes = json.loads(load_fixture("listen/package_delivery_pushes.json"))
+    ring = Ring(auth)
+    listener, _ = await _listening(ring)
+
+    seen = []
+    for i, push in enumerate(pushes):
+        listener._on_notification(_push(123456782, push), str(i))
+        (alert,) = ring.active_alerts()
+        seen.append((alert.state, alert.riid[-4:], alert.description_provider))
+
+    assert seen == [
+        ("human", "6164", "default"),
+        ("package_delivery", "e063", "default"),
+        ("package_delivery", "e063", "default"),
+        ("package_delivery", "e063", "llm"),
+    ]
+
+
+def _event(**changes: object) -> RingEvent:
+    fields: dict = {
+        "id": "1",
+        "doorbot_id": 2,
+        "device_name": "Door",
+        "device_kind": "lpd_v1",
+        "now": time.time(),
+        "expires_in": 180,
+        "kind": "motion",
+        "state": "human",
+        "riid": "a",
+    }
+    return RingEvent(**(fields | changes))
+
+
+def _alert_after(ring: Ring, *events: RingEvent) -> RingEvent:
+    originals = [replace(event) for event in events]
+    for event in events:
+        ring._add_event_to_dings_data(event)
+    (alert,) = ring.active_alerts()
+    assert list(events) == originals, "merging must not change what was pushed"
+    return alert
+
+
+async def test_first_push_becomes_the_alert(auth):
+    first = _event()
+    assert _alert_after(Ring(auth), first) == first
+
+
+async def test_repeat_wins_but_keeps_what_it_lacks(auth):
+    first = _event(detection_type="human", image_uuid="u1", image_taken_at=5.0)
+    repeat = replace(
+        first,
+        state="other_motion",
+        is_update=True,
+        detection_type=None,
+        image_uuid=None,
+        image_taken_at=9.0,
+    )
+    alert = _alert_after(Ring(auth), first, repeat)
+    assert (alert.state, alert.is_update) == ("other_motion", True)
+    assert alert.detection_type == "human"
+    assert (alert.image_uuid, alert.image_taken_at) == ("u1", 5.0)
+
+
+async def test_repeat_with_its_own_image_takes_both_image_fields(auth):
+    first = _event(detection_type="human", image_uuid="u1", image_taken_at=5.0)
+    repeat = replace(
+        first, detection_type="vehicle", image_uuid="u2", image_taken_at=None
+    )
+    alert = _alert_after(Ring(auth), first, repeat)
+    assert alert.detection_type == "vehicle"
+    assert (alert.image_uuid, alert.image_taken_at) == ("u2", None)
+
+
+@pytest.mark.parametrize(
+    ("earlier", "later", "expected"),
+    [
+        (("AI", "llm"), ("plain", "default"), ("AI", "llm")),
+        (("AI", "llm,hero"), ("plain", None), ("AI", "llm,hero")),
+        (("AI", "llm"), (None, "llm"), ("AI", "llm")),
+        (("plain", "default"), (None, None), ("plain", "default")),
+        (("plain", "default"), ("", "llm"), ("plain", "default")),
+        (("AI", "llm"), ("newer AI", "llm"), ("newer AI", "llm")),
+        (("plain", "default"), ("AI", "llm"), ("AI", "llm")),
+        (("plain", "default"), ("other", None), ("other", None)),
+        ((None, "llm"), ("plain", "default"), ("plain", "default")),
+    ],
+)
+async def test_repeat_text(auth, earlier, later, expected):
+    first = _event(description=earlier[0], description_provider=earlier[1])
+    repeat = replace(first, description=later[0], description_provider=later[1])
+    alert = _alert_after(Ring(auth), first, repeat)
+    assert (alert.description, alert.description_provider) == expected
+
+
+async def test_repeat_of_a_repeat_keeps_the_ai_text(auth):
+    first = _event(description="AI", description_provider="llm", image_uuid="u")
+    plain = replace(
+        first, description="plain", description_provider=None, image_uuid=None
+    )
+    alert = _alert_after(Ring(auth), first, plain, replace(plain))
+    assert (alert.description, alert.image_uuid) == ("AI", "u")
+
+
+@pytest.mark.parametrize("later_by", [0, 3])
+async def test_another_detection_replaces_and_carries_nothing(auth, later_by):
+    first = _event(
+        detection_type="human",
+        image_uuid="u1",
+        image_taken_at=5.0,
+        description="AI",
+        description_provider="llm",
+    )
+    second = _event(riid="b", now=first.now + later_by, state="package_delivery")
+    assert _alert_after(Ring(auth), first, second) == second
+
+
+@pytest.mark.parametrize("riid", ["a", "b"])
+async def test_an_earlier_detection_changes_nothing(auth, riid):
+    """A detection is its riid and its time: the same riid alone is not one."""
+    first = _event()
+    older = _event(riid=riid, now=first.now - 3, description="old")
+    assert _alert_after(Ring(auth), first, older) == first
+
+
+async def test_late_repeat_does_not_replace_a_detection_of_the_same_second(auth):
+    person = _event()
+    package = _event(riid="b", now=person.now, state="package_delivery")
+    repeat = replace(person, is_update=True, description="AI")
+    assert _alert_after(Ring(auth), person, package, repeat) == package
+
+
+async def test_odd_riid_does_not_lose_the_push(auth):
+    listener, events = await _listening(Ring(auth))
+    with freeze_time(_CREATED):
+        for _ in range(2):
+            listener._on_notification(_modern(lambda e: e.update(riid=["a"])), "1")
+    assert [event.is_update for event in events] == [False, True]
+
+
+async def test_alerts_from_dings_use_text_ids(auth):
+    ring = Ring(auth)
+    push = _event(id="7")
+    ring._add_event_to_dings_data(push)
+    ding = {
+        "id": 7,
+        "doorbot_id": 2,
+        "doorbot_description": "Door",
+        "device_kind": "lpd_v1",
+        "now": push.now,
+        "expires_in": 180,
+        "kind": "motion",
+        "state": "ringing",
+    }
+    ring.dings_data = [ding, ding | {"id": 8}]
+    assert sorted(alert.id for alert in ring.active_alerts()) == ["7", "8"]
+
+
+async def test_two_detections_at_the_same_time_are_not_updates(auth):
+    listener, events = await _listening(Ring(auth))
+    with freeze_time(_CREATED):
+        for riid in ["a", "b", "a", "b"]:
+            listener._on_notification(_modern(lambda e, r=riid: e.update(riid=r)), "1")
+    assert [event.is_update for event in events] == [False, False, True, True]
+    assert events[0].get_key() == events[1].get_key()
+
+
+@pytest.mark.parametrize(
+    ("ding_id", "riid", "expected"),
+    [
+        ("55", "abc", "55"),
+        (55, "abc", "55"),
+        (None, "abc", "abc"),
+        ("missing", "abc", "abc"),
+        (None, None, "1724945621824"),
+        ("missing", "missing", "1724945621824"),
+    ],
+)
+async def test_modern_id(auth, ding_id, riid, expected):
+    def change(event: dict) -> None:
+        for target, key, value in [
+            (event["ding"], "id", ding_id),
+            (event, "riid", riid),
+        ]:
+            if value == "missing":
+                del target[key]
+            else:
+                target[key] = value
+
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(_modern(change), "1")
+    assert [event.id for event in events] == [expected]
+
+
+async def test_modern_id_with_null_eventito_is_ignored_quietly(auth, caplog):
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(
+        _modern(lambda e: (e["ding"].pop("id"), e.update(riid=None, eventito=None))),
+        "1",
+    )
+    assert events == []
+    assert "Unable to parse" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("kind", "state"), [("motion", "other_motion"), ("ding", None)]
+)
+async def test_modern_push_without_subtype(auth, kind, state):
+    def change(event: dict) -> None:
+        del event["ding"]["subtype"]
+        del event["ding"]["detection_type"]
+
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(_modern(change, kind=kind), "1")
+    assert [(event.kind, event.state) for event in events] == [(kind, state)]
+
+
+@pytest.mark.parametrize(
+    ("img", "expected"),
+    [
+        ({"snapshot_uuid": "u:1", "timestamp": 1500}, ("u:1", 1.5)),
+        ({"snapshot_uuid": "u"}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": "1500"}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": 0}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": -5}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": 10**400}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": float("inf")}, ("u", None)),
+        ({"snapshot_uuid": "u", "timestamp": True}, ("u", None)),
+        ({"snapshot_uuid": "", "timestamp": 1500}, (None, None)),
+        ({"timestamp": 1500}, (None, None)),
+        (["u"], (None, None)),
+        ("missing", (None, None)),
+        (None, (None, None)),
+        ("", (None, None)),
+        ("${img}", (None, None)),
+    ],
+)
+async def test_modern_image_fields(auth, img, expected):
+    msg = _modern(lambda _: None)
+    if img == "missing":
+        del msg["data"]["img"]
+    elif img is None or isinstance(img, str):
+        msg["data"]["img"] = img
+    else:
+        msg["data"]["img"] = json.dumps(img)
+
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(msg, "1")
+    assert [(e.image_uuid, e.image_taken_at) for e in events] == [expected]
+
+
+@pytest.mark.parametrize("image", ["u:1", None, ""])
+async def test_legacy_push_fields(auth, image):
+    msg = load_alert_v1("camera_motion", 123456782, created_at=_CREATED)
+    gcm_data = json.loads(msg["data"]["gcmData"])
+    gcm_data["ding"]["image_uuid"] = image
+    gcm_data["ding"]["detection_type"] = "vehicle"
+    del gcm_data["subtype"]
+    msg["data"]["gcmData"] = json.dumps(gcm_data)
+
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(msg, "1")
+
+    (event,) = events
+    assert event.id == "12345678901234"
+    assert event.state == "vehicle"
+    assert event.riid == "0123456789abcdef0123456789abcdef"
+    assert event.detection_type == "vehicle"
+    assert event.description == "There is motion at your Front Floodcam"
+    assert event.description_provider is None
+    assert event.image_uuid == (image or None)
+    assert event.image_taken_at == (event.now if image else None)
+
+
+async def test_legacy_push_without_text_or_riid(auth):
+    msg = load_alert_v1("doorbot_ding", 123456781)
+    gcm_data = json.loads(msg["data"]["gcmData"])
+    del gcm_data["aps"], gcm_data["ding"]["riid"], gcm_data["subtype"]
+    msg["data"]["gcmData"] = json.dumps(gcm_data)
+
+    listener, events = await _listening(Ring(auth))
+    listener._on_notification(msg, "1")
+
+    assert [(e.state, e.riid, e.description) for e in events] == [
+        ("ringing", None, None)
+    ]
+
+
+async def test_intercom_unlock_id_is_text(ring):
+    listener, events = await _listening(ring)
+    listener._on_notification(load_alert_v1("intercom_unlock", 185036587), "1")
+    assert [event.id for event in events] == ["1"]
+
+
+async def test_raw_push_is_logged_at_debug(auth, caplog):
+    caplog.set_level(logging.DEBUG, logger="ring_doorbell")
+    listener, _ = await _listening(Ring(auth))
+    msg = _modern(lambda _: None)
+    listener._on_notification(msg, "1")
+    assert (
+        f"Event data: {msg['data']['data']} "
+        f"android_config: {msg['data']['android_config']}"
+    ) in caplog.text

@@ -262,10 +262,13 @@ async def test_listen_event_handler(mocker, auth):
     )
     listener._on_notification(msg, "1234567")
     exp = (
-        "2023-10-24 09:42:18.789709: RingEvent(id=12345678901234, "
+        "2023-10-24 09:42:18.789709: RingEvent(id='12345678901234', "
         "doorbot_id=12345678, device_name='Front Floodcam'"
         ", device_kind='floodlight_v2', now=1698140538.789709,"
-        " expires_in=180, kind='motion', state='human', is_update=False) : "
+        " expires_in=180, kind='motion', state='human', is_update=False,"
+        " riid='0123456789abcdef0123456789abcdef',"
+        " image_uuid='abcd1234-cd12-f321-123a-abcdef123456:12345678',"
+        " image_taken_at=1698140538.789709) : "
         "Currently active count = 1"
     )
     echomock.assert_called_with(exp)
