@@ -18,10 +18,12 @@ from ring_doorbell.const import (
     API_URI,
     API_VERSION,
     DEFAULT_LISTEN_EVENT_EXPIRES_IN,
+    DEVICE_ALERT_STATES,
     FCM_API_KEY,
     FCM_APP_ID,
     FCM_PROJECT_ID,
     FCM_RING_SENDER_ID,
+    KIND_DEVICE_ALERT,
     KIND_DING,
     KIND_INTERCOM_UNLOCK,
     KIND_MOTION,
@@ -45,9 +47,18 @@ _logger = logging.getLogger(__name__)
 # Beyond any real time (the year 5138), and still safe to divide
 MAX_TIMESTAMP_MS = 1e14
 
+# Ring sends each device notice twice, usually within a second
+DEVICE_ALERT_COPY_SECONDS = 30
+
 OnNotificationCallable = Callable[[RingEvent], None]
 CredentialsUpdatedCallable = Callable[[dict[str, Any]], None]
 ConnectionCallable = Callable[[bool], None]
+
+
+def _epoch_seconds(milliseconds: Any) -> float | None:
+    """Return a push's millisecond timestamp in seconds, None if unusable."""
+    valid = type(milliseconds) in (int, float) and 0 < milliseconds < MAX_TIMESTAMP_MS
+    return milliseconds / 1000 if valid else None
 
 
 @dataclass
@@ -809,12 +820,63 @@ class RingEventListener:
             return {}
         if not isinstance(img, dict) or not (uuid := img.get("snapshot_uuid")):
             return {}
-        taken_ms: Any = img.get("timestamp")
-        valid = type(taken_ms) in (int, float) and 0 < taken_ms < MAX_TIMESTAMP_MS
         return {
             "image_uuid": str(uuid),
-            "image_taken_at": taken_ms / 1000 if valid else None,
+            "image_taken_at": _epoch_seconds(img.get("timestamp")),
         }
+
+    def _date_untimed_alert(self, device_id: int, state: str) -> float:
+        """Return the time of a device notice that does not carry one.
+
+        The two copies of a notice must get the same time, or the second one is
+        not recognized as an update.
+        """
+        now = time.time()
+        latest = max(
+            (
+                event.now
+                for event in self._ring.push_dings_data
+                if (event.doorbot_id, event.kind, event.state)
+                == (device_id, KIND_DEVICE_ALERT, state)
+            ),
+            default=None,
+        )
+        if latest is not None and abs(now - latest) <= DEVICE_ALERT_COPY_SECONDS:
+            return latest
+        return now
+
+    def _get_device_alert_event(self, gcm_data: dict) -> RingEvent | None:
+        """Return a device_alert event for Ring's power/battery notices."""
+        action = gcm_data.get("action")
+        data = gcm_data.get("data")
+        if (
+            not isinstance(action, str)
+            or not action.startswith("com.ring.push.")
+            or not isinstance(data, dict)
+            or not isinstance(device_id := data.get("doorbot_id"), int)
+        ):
+            return None
+        if (state := DEVICE_ALERT_STATES.get(action)) is None:
+            state = action.removeprefix("com.ring.push.").lower()
+            _logger.debug("Unmapped device alert %s: %s", action, json.dumps(gcm_data))
+        now = _epoch_seconds(data.get("timestamp_epoch_ms"))
+        if now is None:
+            now = self._date_untimed_alert(device_id, state)
+        aps = gcm_data.get("aps") or {}
+        level = data.get("battery_level")
+        device = self._ring.get_device_by_api_id(device_id)
+        return RingEvent(
+            id=f"{state}-{int(now)}",
+            doorbot_id=device_id,
+            device_name=data.get("device_name") or (device.name if device else ""),
+            device_kind=data.get("device_kind") or (device.kind if device else ""),
+            now=now,
+            expires_in=DEFAULT_LISTEN_EVENT_EXPIRES_IN,
+            kind=KIND_DEVICE_ALERT,
+            state=state,
+            description=aps.get("alert") or aps.get("title"),
+            battery_level=level if isinstance(level, int) else None,
+        )
 
     def _get_legacy_ring_event(self, gcm_data: dict) -> RingEvent | None:
         re: RingEvent | None = None
@@ -825,10 +887,11 @@ class RingEventListener:
             == KIND_INTERCOM_UNLOCK
         ):
             re = self._get_intercom_unlock_event(gcm_data)
-        elif "community_alert" not in gcm_data:
-            _logger.debug(
-                "Unexpected alert type in gcmData.  Full message is:\n%s",
-                json.dumps(gcm_data),
-            )
-            return None
+        else:
+            re = self._get_device_alert_event(gcm_data)
+            if re is None and "community_alert" not in gcm_data:
+                _logger.debug(
+                    "Unexpected alert type in gcmData.  Full message is:\n%s",
+                    json.dumps(gcm_data),
+                )
         return re

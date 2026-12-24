@@ -1823,6 +1823,206 @@ async def test_motion_state_legacy_package(auth):
     assert events[0].state == "package_delivery"
 
 
+def _legacy(gcm_data: dict) -> dict:
+    msg = json.loads(load_fixture("listen/fcmdata_v1.json"))
+    msg["data"]["gcmData"] = json.dumps(gcm_data)
+    return msg
+
+
+POWER_LOST = {
+    "aps": {"alert": "Back Yard stopped receiving power and is now in Low Power Mode."},
+    "action": "com.ring.push.DEVICE_SWITCHED_TO_LOW_POWER_MODE",
+    "data": {
+        "device_name": "Back Yard",
+        "device_kind": "cocoa_camera_v2",
+        "doorbot_id": 987652,
+        "location_id": "1234abcd-12cd-123f-de12-0123456789ab",
+    },
+}
+LOW_BATTERY = {
+    "aps": {"title": "Battery at 30% - Back Yard needs charging."},
+    "action": "com.ring.push.LOW_BATTERY_ALERT",
+    "data": {
+        "doorbot_id": 987652,
+        "device_kind": "cocoa_camera_v2",
+        "device_name": "Back Yard",
+        "battery_level": 30,
+        "timestamp_epoch_ms": 1791576337000,
+    },
+}
+
+
+async def test_device_alerts(auth, freezer: FrozenDateTimeFactory):
+    freezer.move_to("2026-10-09T20:05:40Z")  # just after the battery notice's time
+    ring = Ring(auth)
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+
+    listener._on_notification(_legacy(POWER_LOST), "1")
+    listener._on_notification(_legacy(LOW_BATTERY), "2")
+    listener._on_notification(_legacy(LOW_BATTERY), "3")  # Ring sends twice
+    unknown = {
+        **POWER_LOST,
+        "action": "com.ring.push.DEVICE_SWITCHED_TO_FULL_POWER_MODE",
+    }
+    listener._on_notification(_legacy(unknown), "4")
+
+    power, battery, battery_again, other = events
+    assert (power.kind, power.state, power.doorbot_id) == (
+        "device_alert",
+        "power_lost",
+        987652,
+    )
+    assert power.description == (
+        "Back Yard stopped receiving power and is now in Low Power Mode."
+    )
+    assert (battery.state, battery.battery_level, battery.now) == (
+        "low_battery",
+        30,
+        1791576337.0,
+    )
+    assert battery.description == "Battery at 30% - Back Yard needs charging."
+    assert battery_again.is_update is True
+    # Not mapped yet: still delivered, named after the action
+    assert other.state == "device_switched_to_full_power_mode"
+    await listener.stop()
+
+
+async def test_non_device_legacy_pushes_ignored(auth, caplog):
+    caplog.set_level(logging.DEBUG, logger="ring_doorbell")
+    ring = Ring(auth)
+    listener = RingEventListener(ring)
+    await listener.start()
+    events: list = []
+    listener.add_notification_callback(events.append)
+
+    listener._on_notification(_legacy({"community_alert": {}}), "1")
+    assert "Unexpected alert type" not in caplog.text
+
+    listener._on_notification(_legacy({"action": "com.ring.push.X", "data": {}}), "2")
+    listener._on_notification(
+        _legacy({"action": "other", "data": {"doorbot_id": 1}}), "3"
+    )
+    assert caplog.text.count("Unexpected alert type") == 2
+    assert events == []
+    await listener.stop()
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "com.ring.push.INTERCOM_UNLOCK_FROM_APP",
+        "com.ring.push.INTERCOM_UNLOCK_FROM_DEVICE",
+    ],
+)
+async def test_unlock_is_not_a_device_alert(auth, action):
+    listener, events = await _listening(Ring(auth))
+    msg = load_alert_v1("intercom_unlock", 185036587)
+    gcm_data = json.loads(msg["data"]["gcmData"])
+    gcm_data["action"] = action
+    gcm_data["data"] = {"doorbot_id": 185036587}
+
+    listener._on_notification(_legacy(gcm_data), "1")
+
+    assert [event.kind for event in events] == ["intercom_unlock"]
+
+
+@pytest.mark.parametrize(
+    "sent_ms",
+    [None, "1791576337000", float("inf"), float("nan"), 10**400, -1, True],
+    ids=["missing", "text", "infinite", "nan", "huge", "negative", "boolean"],
+)
+async def test_notice_without_a_usable_time_is_dated_now(
+    auth, freezer: FrozenDateTimeFactory, sent_ms
+):
+    freezer.move_to("2026-10-09T20:05:40Z")
+    listener, events = await _listening(Ring(auth))
+    data = {**POWER_LOST["data"], "timestamp_epoch_ms": sent_ms}
+    if sent_ms is None:
+        del data["timestamp_epoch_ms"]
+
+    listener._on_notification(_legacy({**POWER_LOST, "data": data}), "1")
+
+    assert [event.now for event in events] == [time.time()]
+
+
+@pytest.mark.parametrize("apart", [2, 30])
+async def test_second_copy_of_a_notice_is_an_update(
+    auth, freezer: FrozenDateTimeFactory, apart
+):
+    freezer.move_to("2026-10-09T20:05:40Z")
+    ring = Ring(auth)
+    listener, events = await _listening(ring)
+
+    listener._on_notification(_legacy(POWER_LOST), "1")
+    freezer.tick(apart)
+    listener._on_notification(_legacy(POWER_LOST), "2")
+
+    first, second = events
+    assert (second.id, second.now) == (first.id, first.now)
+    assert (first.is_update, second.is_update) == (False, True)
+    assert len(ring.active_alerts()) == 1
+
+
+@pytest.mark.parametrize(
+    ("apart", "change"),
+    [
+        (31, {}),
+        (-31, {}),
+        (2, {"data": {**POWER_LOST["data"], "doorbot_id": 987653}}),
+        (2, {"action": "com.ring.push.DEVICE_SWITCHED_TO_FULL_POWER_MODE"}),
+    ],
+    ids=["too_late", "clock_set_back", "another_camera", "another_state"],
+)
+async def test_separate_notices_are_not_updates(
+    auth, freezer: FrozenDateTimeFactory, apart, change
+):
+    freezer.move_to("2026-10-09T20:05:40Z")
+    listener, events = await _listening(Ring(auth))
+
+    listener._on_notification(_legacy(POWER_LOST), "1")
+    freezer.tick(apart)
+    listener._on_notification(_legacy({**POWER_LOST, **change}), "2")
+
+    first, second = events
+    assert (second.now, second.is_update) == (time.time(), False)
+    if not change:
+        assert second.id != first.id  # Home Assistant tells them apart by it
+
+
+async def test_notice_with_odd_or_missing_details(auth):
+    """The account's own data fills in, and a level that is no number is left out."""
+    ring = Ring(auth)
+    await ring.async_update_devices()
+    listener, events = await _listening(ring)
+    data = {"doorbot_id": 987652, "battery_level": "30"}
+
+    listener._on_notification(_legacy({**LOW_BATTERY, "data": data}), "1")
+
+    (event,) = events
+    device = ring.get_device_by_api_id(987652)
+    assert device.name
+    assert (event.device_name, event.device_kind) == (device.name, device.kind)
+    assert event.battery_level is None
+
+
+async def test_late_copy_takes_the_time_of_the_latest_notice(
+    auth, freezer: FrozenDateTimeFactory
+):
+    freezer.move_to("2026-10-09T20:05:40Z")
+    listener, events = await _listening(Ring(auth))
+
+    for apart in (0, 31, 2):
+        freezer.tick(apart)
+        listener._on_notification(_legacy(POWER_LOST), "1")
+
+    first, again, copy = events
+    assert first.now != again.now == copy.now
+    assert copy.is_update is True
+
+
 _CREATED = "2026-10-09T03:15:00Z"
 
 
@@ -1890,6 +2090,15 @@ def _alert_after(ring: Ring, *events: RingEvent) -> RingEvent:
     (alert,) = ring.active_alerts()
     assert list(events) == originals, "merging must not change what was pushed"
     return alert
+
+
+@pytest.mark.parametrize(("repeated", "kept"), [(None, 30), (29, 29), (0, 0)])
+async def test_repeat_keeps_the_battery_level_it_lacks(auth, repeated, kept):
+    first = _event(
+        kind="device_alert", state="low_battery", riid=None, battery_level=30
+    )
+    repeat = replace(first, is_update=True, battery_level=repeated)
+    assert _alert_after(Ring(auth), first, repeat).battery_level == kept
 
 
 async def test_first_push_becomes_the_alert(auth):

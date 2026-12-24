@@ -263,6 +263,13 @@ These fields come from received push notifications; the library does not fetch
 historical AI descriptions. ``async_history(detection_type=...)`` filters history
 by any detection in a ding.
 
+Ring's notices about a camera itself arrive as events of ``kind``
+``device_alert``. Their ``state`` is ``power_lost`` or ``low_battery``; a notice
+the library does not know yet is still delivered, with its name in lower case,
+for example ``device_switched_to_full_power_mode``. ``description`` holds Ring's
+text, and ``battery_level`` the battery percentage when Ring sends it. Ring sends
+each notice twice, and the second one is marked ``is_update``.
+
 Camera images
 +++++++++++++
 

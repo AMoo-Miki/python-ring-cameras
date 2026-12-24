@@ -59,8 +59,12 @@ def _merge_repeat(earlier: RingEvent, later: RingEvent) -> RingEvent:
         and not is_ai_description(later.description_provider)
     )
     text = earlier if keep_text else later
+    battery_level = later.battery_level
+    if battery_level is None:
+        battery_level = earlier.battery_level
     return replace(
         later,
+        battery_level=battery_level,
         detection_type=detection_type,
         image_uuid=image.image_uuid,
         image_taken_at=image.image_taken_at,
