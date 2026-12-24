@@ -241,6 +241,45 @@ def test_outdoor_cam_powered_attributes(ring, kind, model):
     assert dev.has_capability("video") is True
 
 
+def test_stick_up_cam_pro_attributes(ring):
+    dev = ring.devices()["stickup_cams"][0]
+    dev._attrs["kind"] = "stickup_cam_medusa"
+
+    assert dev.family == "stickup_cams"
+    assert dev.model == "Stick Up Cam Pro"
+    assert dev.has_capability("video") is True
+    assert dev.has_capability("motion_detection") is True
+    assert dev.has_capability("siren") is True
+    assert dev.has_capability("history") is True
+    assert dev.has_capability("light") is False
+
+
+@pytest.mark.parametrize(
+    "kind", ["cocoa_camera_v2", "chromis_stickup", "stickup_cam_medusa"]
+)
+@pytest.mark.parametrize(
+    ("health_attrs", "has_battery"),
+    [
+        pytest.param({"health": {"battery_present": True}}, True, id="present"),
+        pytest.param({"health": {"battery_present": False}}, False, id="absent"),
+        pytest.param({"health": {"battery_present": None}}, True, id="present-null"),
+        pytest.param({"health": {"rssi": -50}}, True, id="not-reported"),
+        pytest.param({"health": {}}, True, id="health-empty"),
+        pytest.param({}, True, id="health-missing"),
+        pytest.param({"health": None}, True, id="health-null"),
+    ],
+)
+def test_battery_or_plug_in_cam_battery(ring, kind, health_attrs, has_battery):
+    """A camera with a dead battery reports neither a level nor a battery."""
+    dev = ring.devices()["stickup_cams"][0]
+    dev._attrs["kind"] = kind
+    dev._attrs["battery_life"] = None
+    dev._attrs.pop("health", None)
+    dev._attrs.update(health_attrs)
+
+    assert dev.has_capability("battery") is has_battery
+
+
 @pytest.mark.parametrize(
     ("kind", "model"),
     [
